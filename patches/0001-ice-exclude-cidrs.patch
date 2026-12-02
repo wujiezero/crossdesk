@@ -1,0 +1,181 @@
+From 4d5d72c78c793254ea58f3a92df4609161865017 Mon Sep 17 00:00:00 2001
+From: Jason <jason@local>
+Date: Wed, 2 Dec 2026 14:30:30 +0800
+Subject: [PATCH] ice: allow excluding local interfaces from candidate
+ gathering
+
+Multi-homed hosts (ZeroTier, Tailscale, site-to-site VPN) advertise an
+address on the overlay interface. When both peers can reach each other on
+that overlay, ICE matches a low-latency host pair and silently bypasses the
+public P2P or TURN path, which is usually slower and, for TCP overlays, much
+worse for media.
+
+Read excluded IPv4 CIDRs from MINIRTC_ICE_EXCLUDE_CIDRS or
+~/Library/Application Support/CrossDesk/ice-exclude-cidrs.txt and drop those
+addresses from the explicit local candidate list. Also stop falling back to
+libnice auto-discovery when a filter is configured: the previous fast path
+returned early whenever no IPv6 link-local address was present, which would
+have re-enabled the excluded interface.
+---
+ src/ice/ice_agent.cpp | 114 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/src/ice/ice_agent.cpp b/src/ice/ice_agent.cpp
+index e2c71db..a380203 100644
+--- a/src/ice/ice_agent.cpp
++++ b/src/ice/ice_agent.cpp
+@@ -5,12 +5,23 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <charconv>
++#include <cstdint>
+ #include <cstdlib>
++#include <fstream>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <utility>
+ #include <vector>
+ 
++#if defined(_WIN32)
++#include <ws2tcpip.h>
++#define MINIRTC_INET_PTON InetPtonA
++#else
++#include <arpa/inet.h>
++#define MINIRTC_INET_PTON inet_pton
++#endif
++
+ #include "ice_server_resolver.h"
+ #include "ice_utils.h"
+ #include "log.h"
+@@ -48,17 +59,107 @@ std::optional<UdpPortRange> ParseUdpPortRange(std::string_view text) {
+   return ports;
+ }
+ 
++struct ExcludedCidr {
++  uint32_t network = 0;
++  int bits = 0;
++};
++
++// Local interface addresses that must never be advertised as ICE candidates.
++// Comma/space/newline separated IPv4 CIDRs; '#' starts a comment. The
++// MINIRTC_ICE_EXCLUDE_CIDRS environment variable wins over the file so a
++// build can be verified without touching the on-disk configuration.
++std::string LoadExcludedCidrSpec() {
++  if (const char* value = std::getenv("MINIRTC_ICE_EXCLUDE_CIDRS");
++      value != nullptr && *value != '\0')
++    return value;
++#if defined(_WIN32)
++  const char* base = std::getenv("APPDATA");
++  if (base == nullptr) return {};
++  const std::string path = std::string(base) + "\\CrossDesk\\ice-exclude-cidrs.txt";
++#elif defined(__APPLE__)
++  const char* base = std::getenv("HOME");
++  if (base == nullptr) return {};
++  const std::string path =
++      std::string(base) +
++      "/Library/Application Support/CrossDesk/ice-exclude-cidrs.txt";
++#else
++  const char* base = std::getenv("HOME");
++  if (base == nullptr) return {};
++  const std::string path =
++      std::string(base) + "/.config/crossdesk/ice-exclude-cidrs.txt";
++#endif
++  std::ifstream file(path);
++  if (!file) return {};
++  std::string spec;
++  std::string line;
++  while (std::getline(file, line)) {
++    const auto comment = line.find('#');
++    if (comment != std::string::npos) line.resize(comment);
++    if (!spec.empty()) spec += ',';
++    spec += line;
++  }
++  return spec;
++}
++
++std::vector<ExcludedCidr> ParseExcludedCidrs(std::string_view spec) {
++  std::vector<ExcludedCidr> cidrs;
++  size_t start = 0;
++  while (start <= spec.size()) {
++    auto end = spec.find_first_of(",; \t\r\n", start);
++    if (end == std::string_view::npos) end = spec.size();
++    const std::string_view item = spec.substr(start, end - start);
++    start = end + 1;
++    if (item.empty()) continue;
++    const auto slash = item.find('/');
++    const std::string host(item.substr(0, slash));
++    in_addr address{};
++    if (MINIRTC_INET_PTON(AF_INET, host.c_str(), &address) != 1) continue;
++    int bits = 32;
++    if (slash != std::string_view::npos) {
++      const std::string_view width = item.substr(slash + 1);
++      const auto parsed =
++          std::from_chars(width.data(), width.data() + width.size(), bits);
++      if (parsed.ec != std::errc{} || parsed.ptr != width.data() + width.size() ||
++          bits < 0 || bits > 32)
++        continue;
++    }
++    const uint32_t mask = bits == 0 ? 0u : 0xFFFFFFFFu << (32 - bits);
++    cidrs.push_back({ntohl(address.s_addr) & mask, bits});
++  }
++  return cidrs;
++}
++
++bool IsExcludedLocalAddress(const char* text,
++                            const std::vector<ExcludedCidr>& cidrs) {
++  if (cidrs.empty() || text == nullptr) return false;
++  in_addr address{};
++  if (MINIRTC_INET_PTON(AF_INET, text, &address) != 1) return false;
++  const uint32_t value = ntohl(address.s_addr);
++  for (const auto& cidr : cidrs) {
++    const uint32_t mask = cidr.bits == 0 ? 0u : 0xFFFFFFFFu << (32 - cidr.bits);
++    if ((value & mask) == cidr.network) return true;
++  }
++  return false;
++}
++
+ void PreferUnscopedLocalAddresses(NiceAgent* agent) {
+   // Signaled candidates do not identify the peer's local interface/zone.
+   // Link-local pairs can pass initial checks but lose the reverse data or
+   // consent path on multi-interface hosts. Keep scoped IPv6 in direct_policy;
+   // ordinary signaling uses IPv4/global/ULA addresses when they are available.
++  const auto excluded_cidrs = ParseExcludedCidrs(LoadExcludedCidrSpec());
+   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
+   std::vector<NiceAddress> addresses;
+   size_t link_local_count = 0;
++  size_t excluded_count = 0;
+   for (GList* item = interfaces; item; item = item->next) {
++    const char* text = static_cast<const char*>(item->data);
++    if (IsExcludedLocalAddress(text, excluded_cidrs)) {
++      ++excluded_count;
++      continue;
++    }
+     NiceAddress address{};
+-    if (!nice_address_set_from_string(&address, static_cast<const char*>(item->data))) continue;
++    if (!nice_address_set_from_string(&address, text)) continue;
+     if (nice_address_ip_version(&address) == 6 && nice_address_is_linklocal(&address)) {
+       ++link_local_count;
+     } else {
+@@ -67,10 +168,15 @@ void PreferUnscopedLocalAddresses(NiceAgent* agent) {
+   }
+   g_list_free_full(interfaces, g_free);
+   // Preserve the existing gather behavior on link-local-only networks.
+-  if (!link_local_count || addresses.empty()) return;
++  if (addresses.empty()) {
++    if (!excluded_cidrs.empty())
++      LOG_WARN("ICE local address policy excluded every local address; falling back to libnice discovery");
++    return;
++  }
++  if (!link_local_count && excluded_cidrs.empty()) return;
+   for (auto& address : addresses) nice_agent_add_local_address(agent, &address);
+-  LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
+-           link_local_count, addresses.size());
++  LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses, {} by configuration; retained {} addresses",
++           link_local_count, excluded_count, addresses.size());
+ }
+ 
+ bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
+-- 
+2.54.0 (Apple Git-157)
+
